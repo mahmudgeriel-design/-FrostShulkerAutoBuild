@@ -9,6 +9,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -32,30 +33,29 @@ public final class Main extends JavaPlugin implements Listener {
         saveDefaultConfig();
         Bukkit.getPluginManager().registerEvents(this, this);
 
-        getCommand("frostshulker").setExecutor((sender, command, label, args) -> {
-            if (!(sender instanceof Player)) {
-                sender.sendMessage("§cКоманда доступна только игроку.");
+        if (getCommand("frostshulker") != null) {
+            getCommand("frostshulker").setExecutor((sender, command, label, args) -> {
+                if (!(sender instanceof Player)) {
+                    sender.sendMessage("§cКоманда доступна только игроку.");
+                    return true;
+                }
+
+                Player player = (Player) sender;
+                boolean enabled = !isAutoPickupEnabled(player);
+                autoPickupEnabled.put(player.getUniqueId(), enabled);
+                player.sendMessage(enabled
+                        ? "§a[FrostShulkerAuto] Авто-сбор в шалкер включен."
+                        : "§c[FrostShulkerAuto] Авто-сбор в шалкер выключен.");
                 return true;
-            }
+            });
+        }
 
-            Player player = (Player) sender;
-            boolean enabled = !isAutoPickupEnabled(player);
-            autoPickupEnabled.put(player.getUniqueId(), enabled);
-            player.sendMessage(enabled
-                    ? "§a[FrostShulkerAuto] Авто-сбор в шалкер включен."
-                    : "§c[FrostShulkerAuto] Авто-сбор в шалкер выключен.");
-            return true;
-        });
-
-        Bukkit.getConsoleSender().sendMessage("§a[FrostShulkerAuto] Плагин включен.");
+        getLogger().info("FrostShulkerAuto enabled.");
     }
 
     private boolean isAutoPickupEnabled(Player player) {
         Boolean value = autoPickupEnabled.get(player.getUniqueId());
-        if (value != null) {
-            return value;
-        }
-        return getConfig().getBoolean("auto-pickup.enabled", true);
+        return value != null ? value : getConfig().getBoolean("auto-pickup.enabled", true);
     }
 
     private boolean isShulker(ItemStack item) {
@@ -63,25 +63,30 @@ public final class Main extends JavaPlugin implements Listener {
     }
 
     private void openShulker(Player player, ItemStack shulker, int slot) {
-        if (!isShulker(shulker) || shulker.getItemMeta() == null
-                || !(shulker.getItemMeta() instanceof BlockStateMeta)) {
+        if (!isShulker(shulker) || !(shulker.getItemMeta() instanceof BlockStateMeta)) {
+            player.sendMessage("§cНе удалось открыть шалкер.");
             return;
         }
 
         BlockStateMeta meta = (BlockStateMeta) shulker.getItemMeta();
-        BlockState blockState = meta.getBlockState();
-        if (!(blockState instanceof ShulkerBox)) {
+        BlockState state = meta.getBlockState();
+        if (!(state instanceof ShulkerBox)) {
+            player.sendMessage("§cНе удалось прочитать содержимое шалкера.");
             return;
         }
 
-        ShulkerBox box = (ShulkerBox) blockState;
-        ShulkerHolder holder = new ShulkerHolder(shulker, slot);
-        Inventory gui = Bukkit.createInventory(holder, 27, "§8Shulker Box");
+        ShulkerBox box = (ShulkerBox) state;
+        ShulkerHolder holder = new ShulkerHolder(shulker.clone(), slot);
+        Inventory gui = Bukkit.createInventory(holder, 27, "§8Шалкер");
+        holder.inventory = gui;
 
-        for (ItemStack content : box.getInventory().getContents()) {
-            gui.addItem(content == null ? null : content.clone());
+        // setContents preserves empty slots; addItem(null) can throw and prevent the GUI opening.
+        ItemStack[] contents = box.getInventory().getContents();
+        ItemStack[] copy = new ItemStack[27];
+        for (int i = 0; i < Math.min(contents.length, copy.length); i++) {
+            copy[i] = contents[i] == null ? null : contents[i].clone();
         }
-
+        gui.setContents(copy);
         player.openInventory(gui);
     }
 
@@ -90,26 +95,47 @@ public final class Main extends JavaPlugin implements Listener {
         if (!(event.getWhoClicked() instanceof Player)) {
             return;
         }
-
         Player player = (Player) event.getWhoClicked();
-        if (event.getClickedInventory() == null
-                || event.getClickedInventory().equals(player.getInventory())) {
-            if (event.isRightClick()) {
-                ItemStack clicked = event.getCurrentItem();
-                if (isShulker(clicked)) {
-                    event.setCancelled(true);
-                    openShulker(player, clicked, event.getSlot());
-                }
+        Inventory top = event.getView().getTopInventory();
+        InventoryHolder holder = top.getHolder();
+
+        // Keep the source shulker in its original inventory slot while the GUI is open.
+        if (holder instanceof ShulkerHolder) {
+            ShulkerHolder shulkerHolder = (ShulkerHolder) holder;
+            ItemStack current = event.getCurrentItem();
+            boolean sourceSlotClicked = event.getClickedInventory() != null
+                    && event.getClickedInventory().equals(player.getInventory())
+                    && event.getSlot() == shulkerHolder.slot;
+            boolean sourceSlotUsedAsHotbarSwap = event.getHotbarButton() == shulkerHolder.slot
+                    && event.getHotbarButton() >= 0;
+
+            if (sourceSlotClicked || sourceSlotUsedAsHotbarSwap || isShulker(current)
+                    || (event.getCursor() != null && isShulker(event.getCursor()))) {
+                event.setCancelled(true);
             }
+            return;
+        }
+
+        if (event.getClickedInventory() == null
+                || !event.getClickedInventory().equals(player.getInventory())
+                || !event.isRightClick()) {
+            return;
+        }
+
+        ItemStack clicked = event.getCurrentItem();
+        if (isShulker(clicked)) {
+            event.setCancelled(true);
+            openShulker(player, clicked, event.getSlot());
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerInteract(PlayerInteractEvent event) {
-        if (event.getAction().name().startsWith("RIGHT_CLICK")) {
+        // Only open from right-clicking air. Right-clicking a block must remain vanilla,
+        // so the player can place the shulker normally.
+        if (event.getAction().name().equals("RIGHT_CLICK_AIR")) {
             Player player = event.getPlayer();
             ItemStack mainHand = player.getInventory().getItemInMainHand();
-
             if (isShulker(mainHand)) {
                 event.setCancelled(true);
                 openShulker(player, mainHand, player.getInventory().getHeldItemSlot());
@@ -127,38 +153,41 @@ public final class Main extends JavaPlugin implements Listener {
     @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
         Inventory inventory = event.getInventory();
-        InventoryHolder holder = inventory.getHolder();
-        if (!(holder instanceof ShulkerHolder)) {
+        InventoryHolder inventoryHolder = inventory.getHolder();
+        if (!(inventoryHolder instanceof ShulkerHolder)) {
             return;
         }
 
-        ShulkerHolder shulkerHolder = (ShulkerHolder) holder;
-        ItemStack original = shulkerHolder.shulker;
-        ItemMeta itemMeta = original.getItemMeta();
+        ShulkerHolder holder = (ShulkerHolder) inventoryHolder;
+        ItemStack updated = holder.shulker.clone();
+        ItemMeta itemMeta = updated.getItemMeta();
         if (!(itemMeta instanceof BlockStateMeta)) {
             return;
         }
 
         BlockStateMeta meta = (BlockStateMeta) itemMeta;
-        BlockState blockState = meta.getBlockState();
-        if (!(blockState instanceof ShulkerBox)) {
+        BlockState state = meta.getBlockState();
+        if (!(state instanceof ShulkerBox)) {
             return;
         }
 
-        ShulkerBox box = (ShulkerBox) blockState;
-        box.getInventory().clear();
-        for (ItemStack content : inventory.getContents()) {
-            if (content != null) {
-                box.getInventory().addItem(content.clone());
-            }
+        ShulkerBox box = (ShulkerBox) state;
+        ItemStack[] contents = new ItemStack[box.getInventory().getSize()];
+        ItemStack[] guiContents = inventory.getContents();
+        for (int i = 0; i < Math.min(contents.length, guiContents.length); i++) {
+            contents[i] = guiContents[i] == null ? null : guiContents[i].clone();
         }
-
+        box.getInventory().setContents(contents);
         meta.setBlockState(box);
-        original.setItemMeta(meta);
+        updated.setItemMeta(meta);
 
         if (event.getPlayer() instanceof Player) {
             Player player = (Player) event.getPlayer();
-            player.getInventory().setItem(shulkerHolder.slot, original);
+            if (holder.slot == 40) {
+                player.getInventory().setItemInOffHand(updated);
+            } else if (holder.slot >= 0 && holder.slot < player.getInventory().getSize()) {
+                player.getInventory().setItem(holder.slot, updated);
+            }
         }
     }
 
@@ -176,8 +205,7 @@ public final class Main extends JavaPlugin implements Listener {
 
         ItemStack remaining = picked.clone();
         for (ItemStack inventoryItem : player.getInventory().getContents()) {
-            if (!isShulker(inventoryItem) || inventoryItem.getItemMeta() == null
-                    || !(inventoryItem.getItemMeta() instanceof BlockStateMeta)) {
+            if (!isShulker(inventoryItem) || !(inventoryItem.getItemMeta() instanceof BlockStateMeta)) {
                 continue;
             }
 
@@ -192,32 +220,27 @@ public final class Main extends JavaPlugin implements Listener {
             meta.setBlockState(box);
             inventoryItem.setItemMeta(meta);
 
-            remaining = null;
-            for (ItemStack left : leftovers.values()) {
-                remaining = left.clone();
+            if (leftovers.isEmpty()) {
+                remaining = null;
                 break;
             }
-
-            if (remaining == null) {
-                break;
-            }
+            // A dropped stack has at most 64 items, so it can leave at most one remainder stack.
+            remaining = leftovers.values().iterator().next().clone();
         }
 
         if (remaining == null) {
             event.setCancelled(true);
             event.getItem().remove();
-            return;
-        }
-
-        if (remaining.getAmount() != picked.getAmount()) {
+        } else if (remaining.getAmount() != picked.getAmount()) {
             event.setCancelled(true);
-            picked.setAmount(remaining.getAmount());
+            event.getItem().setItemStack(remaining);
         }
     }
 
-    private static class ShulkerHolder implements InventoryHolder {
+    private static final class ShulkerHolder implements InventoryHolder {
         private final ItemStack shulker;
         private final int slot;
+        private Inventory inventory;
 
         private ShulkerHolder(ItemStack shulker, int slot) {
             this.shulker = shulker;
@@ -226,7 +249,7 @@ public final class Main extends JavaPlugin implements Listener {
 
         @Override
         public Inventory getInventory() {
-            return null;
+            return inventory;
         }
     }
 }
